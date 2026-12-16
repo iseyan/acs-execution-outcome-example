@@ -1,8 +1,12 @@
 # Refund after an ALLOW decision
 
-Review draft 0.4 for [ACS Discussion #128](https://github.com/GenAI-Security-Project/agent-control-standard/discussions/128).
+Review draft 0.5 for [ACS Discussion #128](https://github.com/GenAI-Security-Project/agent-control-standard/discussions/128).
 
 Can an authorized observer confirm a refund while the model receives no refund result? Compare A and B. Then compare B and C to see what changes when the provider record belongs to another refund.
+
+## Changes since v0.4
+
+Cases M–P compare dispatch records with provider evidence. A–L retain their previous behavior. The references for K and L are clarified below.
 
 ## Changes since v0.3
 
@@ -56,9 +60,30 @@ David Luna suggested checking the provider record against the actual request and
 
 The host supplies the expected provider from its trusted route. The ACS hook IDs correlate the request and result inside the host. The provider can see the refund ID in the arguments. The example assumes that each provider reserves a supplied refund ID for a single operation. If the request supplies one, the record must echo it. An available digest must also match. An ID-only match under this assumption does not independently verify the amount or beneficiary.
 
-For the alternative in K, the observer receives the pre-verified approval associated with each occurrence. Each approval binds a provider, a unique one-time nonce and the digest. The provider echoes the nonce and digest in its authenticated record. If either side invokes this mode, both must supply matching evidence. The digest is SHA-256 over compact, key-sorted UTF-8 JSON of the tool and arguments, using Python JSON escaping and integer cents. This convention applies only to these examples.
+K illustrates the evidence binding in [Christian Janbjer’s DEWP §4.7](https://datatracker.ietf.org/doc/html/draft-janbjer-dewp-03#section-4.7). In K, the observer receives the pre-verified approval associated with each occurrence. Each approval binds a provider, a unique one-time nonce and the digest. The provider echoes the nonce and digest in its authenticated record. If either side invokes this mode, both must supply matching evidence. The digest is SHA-256 over compact, key-sorted UTF-8 JSON of the tool and arguments, using Python JSON escaping and integer cents. This convention applies only to these examples.
 
-L models consumption before dispatch. Reading evidence again does not consume an approval. The gate uses an in-memory set within one sequential run. It does not issue nonces, verify signatures, persist across restarts or coordinate concurrent workers. K and L are separate checks outside ACS. No new hook fields are required.
+L illustrates single use in [Christian Janbjer’s DIV §5](https://datatracker.ietf.org/doc/html/draft-janbjer-div-03#section-5). The gate consumes the nonce before a new execution can begin. Reading evidence again does not consume an approval. The gate uses an in-memory set within one sequential run. It does not issue nonces, verify signatures, persist across restarts or coordinate concurrent workers. K and L are separate checks outside ACS. No new hook fields are required.
+
+## Recovery after a lost response (M–P)
+
+One approval passes the gate. The first response is lost. The scripted history contains a second send under that approval. L checks a fresh attempt to redeem the approval. M observes an existing resend. The observer never authorizes a send.
+
+| Case | Evidence | Exact refund count | Further retry |
+| --- | --- | --- | --- |
+| M | Two sends with the same nonce and payload hash | Unknown | Held |
+| N | M plus a provider transaction ID and digest without a trusted link to this request | Unknown | Held |
+| O | Two different payload hashes for the same nonce | Unknown | Held for dispatch conflict |
+| P | M plus a complete, trusted provider ledger with one linked transaction | One within the window | Duplicate prohibited |
+
+P also checks two variants within the same observation window. Two distinct transaction IDs in the complete ledger establish two refunds under one approval. The ledger does not show which send caused each posting. An empty complete ledger establishes zero refunds in the window. A further attempt still requires separate permission.
+
+M and O illustrate multiple dispatch records and a dispatch conflict under [DEWP §4.7](https://datatracker.ietf.org/doc/html/draft-janbjer-dewp-03#section-4.7). The trace is scoped to one provider. Each send has a distinct attempt ID. Repeated copies of a record count once.
+
+N illustrates [David Luna’s boundary case](https://github.com/GenAI-Security-Project/agent-control-standard/discussions/128#discussioncomment-20465895). The request supplies no operation ID. A transaction ID identifies a provider posting. Linking it to this request requires a trusted mapping. The control supplies that link through the approval nonce and matching digest. One linked posting rules out a duplicate under local policy while leaving the total open.
+
+**What M and P establish.** Approval, execution and result delivery are separate questions. Counting effects requires separate evidence too. Both traces show two sends. P assumes the provider reports every effect for this approval in a closed window covering both sends, with one stable ID per distinct posting. The complete flag represents this assumption. The example cannot verify completeness. A partial report with one matching ID establishes at least one posting. Only the complete report establishes exactly one in P. P grants no retry permission.
+
+These local checks add no ACS fields. The optional schemas cover ACS hook payloads only. The dispatch and ledger records are synthetic and outside those schemas.
 
 ## Run locally
 
@@ -67,10 +92,10 @@ Python 3.10 or later. No network, credentials or live services are used by the t
 ```sh
 python test_acs128_refund.py -v
 python test_acs128_refund.py -v Additional
-python test_acs128_refund.py -v Core Additional Binding
+python test_acs128_refund.py -v Core Additional Binding Recovery
 ```
 
-The first command runs A–D. The second runs E–F. The third runs all 12 tests, as does standard unittest discovery.
+The first command runs A–D. The second runs E–F. The third runs all 16 tests, as does standard unittest discovery.
 
 ## Optional payload check
 
@@ -84,7 +109,7 @@ Use the two base schemas from [GenAI-Security-Project/agent-control-standard](ht
 Download both files as raw bytes into a directory named `hooks`, preserving LF endings. Alternatively, supply the path to the hooks directory in a checkout of the pinned commit. In a Python environment with `jsonschema` installed, run
 
 ```sh
-python test_acs128_refund.py --schemas hooks -v Core Additional Binding
+python test_acs128_refund.py --schemas hooks -v Core Additional Binding Recovery
 ```
 
 The loader checks both hashes before tests run. The harness validates each generated request and result payload against its base schema, including UUID syntax. It also compares each result's `request_id_ref` with the simulated request ID. All test labels, evidence and retry decisions stay outside the ACS payloads.
@@ -93,7 +118,7 @@ The loader checks both hashes before tests run. The harness validates each gener
 
 The Guardian decisions, evidence availability, disclosure policy and transport behavior are scripted. The tests assert the intended outcomes of this local example. They do not validate provider signatures, ACS envelopes, runtime enforcement, a live adapter or the behavior of a retry engine. The retry output states why the example withholds permission. There is no positive retry case. A passing run supplies no ACS conformance claim.
 
-Local review used Python 3.12.16 and jsonschema 4.26.0. All 12 tests passed with and without schema checks.
+Local review used Python 3.12.16 and jsonschema 4.26.0. All 16 tests passed with and without schema checks.
 
 ## Licensing and attribution
 

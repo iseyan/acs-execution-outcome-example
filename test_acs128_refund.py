@@ -3,7 +3,7 @@
 
     python test_acs128_refund.py -v                 # Core A through D
     python test_acs128_refund.py -v Additional      # Optional E and F
-    python test_acs128_refund.py -v Core Additional Binding  # All cases
+    python test_acs128_refund.py -v Core Additional Binding Recovery  # All cases
     python test_acs128_refund.py -v --schemas path/to/specification/v0.1.0/hooks
 
 ACS source: https://github.com/GenAI-Security-Project/agent-control-standard
@@ -275,6 +275,95 @@ class Binding(Scenario):
         self.assertTrue(uses.consume(PROVIDER, request, approval))
         self.assertFalse(uses.consume(PROVIDER, request, approval))
         self.assertTrue(uses.consume(PROVIDER, request, approval._replace(nonce="n2")))
+
+
+class Dispatch(NamedTuple):
+    attempt_id: str
+    nonce: str
+    action_digest: str
+
+
+class Ledger(NamedTuple):
+    # Authenticated provider evidence for a closed observation window.
+    binding: PostedRecord
+    effect_ids: tuple[str, ...]
+    complete: bool = False
+
+
+class Observation(NamedTuple):
+    attempts: int
+    conflict: bool
+    exact_effects: int | None
+    retry: str
+
+
+def observe(request, provider, approval, trace, ledger=None):
+    """Trace is scoped to the expected provider. Count only distinct sends."""
+    sends = [s for s in trace if s.nonce == approval.nonce]
+    attempts = len({s.attempt_id for s in sends})
+    hashes = {s.action_digest for s in sends}
+    if len(hashes) > 1:
+        return Observation(attempts, True, None, "held (dispatch conflict)")
+    unknown = Observation(attempts, False, None, HELD[2])
+    if (not sends or hashes != {approval.action_digest} or ledger is None
+            or not matches(request, provider, ledger.binding, approval)
+            or not all(ledger.effect_ids)):
+        return unknown
+    if ledger.effect_ids:
+        count = len(set(ledger.effect_ids)) if ledger.complete else None
+        return Observation(attempts, False, count, CONFIRMED[2])
+    if ledger.complete:
+        return Observation(attempts, False, 0, "held (needs separate permission)")
+    return unknown
+
+
+class Recovery(unittest.TestCase):
+    def setUp(self):
+        self.request = refund_request(None)
+        h = digest(self.request)
+        self.approval = Approval(PROVIDER, "n1", h)
+        self.assertTrue(ApprovalUses().consume(PROVIDER, self.request, self.approval))
+        # Scripted history. The response to s1 was lost before the resend.
+        self.trace = (Dispatch("s1", "n1", h), Dispatch("s2", "n1", h))
+        self.record = PostedRecord(None, PROVIDER, h, "n1")
+
+    def view(self, ledger=None, trace=None):
+        return observe(self.request, PROVIDER, self.approval,
+                       self.trace if trace is None else trace, ledger)
+
+    def test_M_lost_response_and_resend(self):
+        self.assertEqual(self.view(), Observation(2, False, None, HELD[2]))
+        self.assertEqual(self.view(trace=self.trace * 2), self.view())
+
+    def test_N_provider_id_without_request_mapping(self):
+        ledger = Ledger(self.record._replace(nonce=None), ("tx-8",))
+        self.assertEqual(self.view(ledger), Observation(2, False, None, HELD[2]))
+        mapped = ledger._replace(binding=self.record)
+        self.assertEqual(self.view(mapped), Observation(2, False, None, CONFIRMED[2]))
+
+    def test_O_dispatch_conflict(self):
+        first, second = self.trace
+        changed = second._replace(action_digest=digest(refund_request(None, amount=1)))
+        self.assertEqual(self.view(trace=(first, changed)),
+                         Observation(2, True, None, "held (dispatch conflict)"))
+        unrelated = changed._replace(nonce="n2")
+        self.assertFalse(self.view(trace=(first, unrelated)).conflict)
+
+    def test_P_exact_count_requires_complete_evidence(self):
+        ledger = Ledger(self.record, ("tx-8",), complete=True)
+        self.assertEqual(self.view(ledger), Observation(2, False, 1, CONFIRMED[2]))
+        self.assertIsNone(self.view(ledger._replace(complete=False)).exact_effects)
+        for ids, count in [(("tx-8", "tx-8"), 1), (("tx-8", "tx-9"), 2), ((), 0)]:
+            with self.subTest(ids=ids):
+                result = self.view(ledger._replace(effect_ids=ids))
+                self.assertEqual(result.exact_effects, count)
+                self.assertEqual(result.retry, CONFIRMED[2] if count else
+                                 "held (needs separate permission)")
+        for change in [dict(provider="payments-b"), dict(nonce="n2"),
+                       dict(nonce=None), dict(action_digest="wrong")]:
+            with self.subTest(change=change):
+                invalid = ledger._replace(binding=self.record._replace(**change))
+                self.assertEqual(self.view(invalid), self.view())
 
 
 def load_schemas(directory):
