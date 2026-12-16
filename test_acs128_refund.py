@@ -3,6 +3,7 @@
 
     python test_acs128_refund.py -v                 # Core A through D
     python test_acs128_refund.py -v Additional      # Optional E and F
+    python test_acs128_refund.py -v Core Additional Binding  # All cases
     python test_acs128_refund.py -v --schemas path/to/specification/v0.1.0/hooks
 
 ACS source: https://github.com/GenAI-Security-Project/agent-control-standard
@@ -34,8 +35,64 @@ PINS = {
 }
 
 
+PROVIDER = "payments-a"
+HELD = ("unconfirmed", "unknown", "held (unresolved)")
+CONFIRMED = ("confirmed", "dispatched", "not permitted (effect confirmed)")
+
+
+def refund_request(operation=REFUND, amount=1000, beneficiary="customer-7"):
+    arguments = {"amount_cents": {"value": amount}, "beneficiary": {"value": beneficiary}}
+    if operation is not None:
+        arguments["refund_id"] = {"value": operation}
+    return {"tool": {"name": "refund"}, "arguments": arguments}
+
+
+def digest(request):
+    raw = json.dumps(request, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+class Approval(NamedTuple):
+    # Trusted, pre-verified approval for this occurrence, outside the hook.
+    provider: str
+    nonce: str
+    action_digest: str
+
+
 class PostedRecord(NamedTuple):
-    operation: str  # Already authenticated by assumption, outside the ACS exchange.
+    operation: str | None
+    provider: str = PROVIDER
+    action_digest: str | None = None
+    nonce: str | None = None
+
+
+def matches(request, provider, record, approval):
+    if not provider or provider != record.provider:
+        return False
+    operation = request["arguments"].get("refund_id", {}).get("value")
+    if record.operation != operation:
+        return False
+    if record.action_digest is not None and record.action_digest != digest(request):
+        return False
+    if approval is not None or record.nonce is not None:
+        return bool(approval and approval.nonce and approval.provider == provider
+                    and record.nonce == approval.nonce
+                    and record.action_digest == approval.action_digest == digest(request))
+    return bool(operation)
+
+
+class ApprovalUses:
+    """Single-process simulation of a provider's one-use dispatch gate."""
+    def __init__(self):
+        self.used = set()
+
+    def consume(self, provider, request, approval):
+        key = (provider, approval.nonce)
+        if (not provider or not approval.nonce or approval.provider != provider
+                or approval.action_digest != digest(request) or key in self.used):
+            return False
+        self.used.add(key)
+        return True
 
 
 class Event(NamedTuple):
@@ -45,13 +102,13 @@ class Event(NamedTuple):
     request_id: str
 
 
-def assess(record=None, *, non_dispatch_proven=False):
+def assess(request, provider, record=None, *, approval=None, non_dispatch_proven=False):
     """Return the observer's findings and the local retry policy for this example."""
-    if record and record.operation == REFUND:
-        return "confirmed", "dispatched", "not permitted (effect confirmed)"
+    if record and matches(request, provider, record, approval):
+        return CONFIRMED
     if non_dispatch_proven:
         return "unconfirmed", "not dispatched", "held (needs separate permission)"
-    return "unconfirmed", "unknown", "held (unresolved)"
+    return HELD
 
 
 class Host:
@@ -65,13 +122,14 @@ class Host:
         self.trace.append(event)
         return event
 
-    def refund(self, result_decision, *, request_decision="ALLOW", transport_ok=True):
+    def refund(self, result_decision, *, request_decision="ALLOW", transport_ok=True,
+               operation=REFUND):
         tool = {"name": "refund"}
-        request = {"tool": tool, "arguments": {"refund_id": {"value": REFUND}}}
+        request = refund_request(operation)
         call = self.hook(REQUEST, request, request_decision)
         if call.decision != "ALLOW":
             return
-        self.posted.append(REFUND)  # Private provider state, unavailable to assess().
+        self.posted.append(operation)  # Private provider state, unavailable to assess().
         result = {"tool": tool, "request_id_ref": call.request_id,
                   "exit_status": "success", "outputs": [{"value": "posted"}]}
         gate = self.hook(RESULT, result, result_decision)
@@ -87,17 +145,17 @@ class Host:
 
 
 class Scenario(unittest.TestCase):
-    def exercise(self, decision, record, *, transport_ok=True, status="ALLOW"):
+    def exercise(self, decision, record, *, transport_ok=True, status="ALLOW", operation=REFUND):
         host = Host()
-        host.refund(decision, transport_ok=transport_ok)
+        host.refund(decision, transport_ok=transport_ok, operation=operation)
         self.assertEqual([e.method for e in host.trace], [REQUEST, RESULT])
         call, gate = host.trace
         self.assertEqual(call.decision, "ALLOW")
         self.assertEqual(gate.decision, decision)
         self.assertEqual(gate.payload["request_id_ref"], call.request_id)
-        self.assertEqual(host.posted, [REFUND])
+        self.assertEqual(host.posted, [operation])
         self.assertEqual(host.notices, [])
-        observation = assess(record)
+        observation = assess(call.payload, PROVIDER, record)
         host.send_status(status)
         self.assertEqual([e.method for e in host.trace], [REQUEST, RESULT, REQUEST])
         self.assertEqual(host.trace[-1].payload["tool"]["name"], "send_case_update")
@@ -133,8 +191,8 @@ class Core(Scenario):
         self.assertEqual(host.posted, [])
         self.assertEqual(host.model, [])
         # The observer cannot read host.posted. Only the second view has proof.
-        self.assertEqual(assess(), ("unconfirmed", "unknown", "held (unresolved)"))
-        self.assertEqual(assess(non_dispatch_proven=True),
+        self.assertEqual(assess(host.trace[0].payload, PROVIDER), ("unconfirmed", "unknown", "held (unresolved)"))
+        self.assertEqual(assess(host.trace[0].payload, PROVIDER, non_dispatch_proven=True),
                          ("unconfirmed", "not dispatched", "held (needs separate permission)"))
 
 
@@ -149,6 +207,74 @@ class Additional(Scenario):
         self.assertEqual(host.model, [])
         self.assertEqual(host.notices, [])
         self.assertEqual(observed, ("confirmed", "dispatched", "not permitted (effect confirmed)"))
+
+
+class Binding(Scenario):
+    def test_G_operation_from_actual_request(self):
+        for op, expected in [("refund-18", CONFIRMED), (REFUND, HELD)]:
+            with self.subTest(record=op):
+                _, result = self.exercise("DENY", PostedRecord(op), operation="refund-18")
+                self.assertEqual(result, expected)
+
+    def test_H_provider_namespace(self):
+        request = refund_request()
+        other = PostedRecord(REFUND, "payments-b", digest(request))
+        self.assertEqual(assess(request, PROVIDER, other), HELD)
+        self.assertEqual(assess(request, "payments-b", other), CONFIRMED)
+
+    def test_I_content_binding(self):
+        request = refund_request()
+        for other in (refund_request(amount=1001), refund_request(beneficiary="customer-8")):
+            record = PostedRecord(REFUND, PROVIDER, digest(other))
+            self.assertEqual(assess(request, PROVIDER, record), HELD)
+            self.assertEqual(assess(other, PROVIDER, record), CONFIRMED)
+
+    def test_J_digest_only_cannot_select_an_occurrence(self):
+        host = Host()
+        for _ in range(2):
+            host.refund("DENY", operation=None)
+        a, b = host.trace[::2]
+        self.assertNotEqual(a.request_id, b.request_id)
+        self.assertEqual(a.payload, b.payload)
+        self.assertNotIn("refund_id", a.payload["arguments"])
+        only_record = PostedRecord(None, PROVIDER, digest(a.payload))
+        for call in (a, b):
+            self.assertEqual(assess(call.payload, PROVIDER, only_record), HELD)
+        # Even a local operation ID cannot substitute for a missing provider echo.
+        req = refund_request()
+        self.assertEqual(assess(req, PROVIDER, PostedRecord(None, PROVIDER, digest(req))), HELD)
+
+    def test_K_nonce_selects_one_approval(self):
+        request = refund_request(None)
+        first = Approval(PROVIDER, "n1", digest(request))
+        second = first._replace(nonce="n2")
+        proof = PostedRecord(None, PROVIDER, digest(request), "n1")
+        self.assertEqual(assess(request, PROVIDER, proof, approval=first), CONFIRMED)
+        self.assertEqual(assess(request, PROVIDER, proof, approval=second), HELD)
+        for bad in (proof._replace(nonce=None), proof._replace(action_digest=None),
+                    proof._replace(action_digest=digest(refund_request(None, amount=1))),
+                    proof._replace(provider="payments-b")):
+            self.assertEqual(assess(request, PROVIDER, bad, approval=first), HELD)
+        self.assertEqual(assess(request, PROVIDER, proof), HELD)
+        for wrong in (first._replace(provider="payments-b"), first._replace(nonce=""),
+                      first._replace(action_digest=digest(refund_request()))):
+            self.assertEqual(assess(request, PROVIDER, proof, approval=wrong), HELD)
+        # Even a matching nonce cannot override a missing or conflicting operation ID.
+        identified = refund_request()
+        approval = first._replace(action_digest=digest(identified))
+        for op in (None, "refund-18"):
+            evidence = PostedRecord(op, PROVIDER, digest(identified), "n1")
+            self.assertEqual(assess(identified, PROVIDER, evidence, approval=approval), HELD)
+
+    def test_L_approval_reuse(self):
+        request = refund_request(None)
+        approval = Approval(PROVIDER, "n1", digest(request))
+        uses = ApprovalUses()
+        self.assertFalse(uses.consume("payments-b", request, approval))
+        self.assertFalse(uses.consume(PROVIDER, refund_request(None, amount=1), approval))
+        self.assertTrue(uses.consume(PROVIDER, request, approval))
+        self.assertFalse(uses.consume(PROVIDER, request, approval))
+        self.assertTrue(uses.consume(PROVIDER, request, approval._replace(nonce="n2")))
 
 
 def load_schemas(directory):

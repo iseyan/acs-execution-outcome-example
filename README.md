@@ -1,8 +1,14 @@
 # Refund after an ALLOW decision
 
-Review draft 0.3 for [ACS Discussion #128](https://github.com/GenAI-Security-Project/agent-control-standard/discussions/128).
+Review draft 0.4 for [ACS Discussion #128](https://github.com/GenAI-Security-Project/agent-control-standard/discussions/128).
 
 Can an authorized observer confirm a refund while the model receives no refund result? Compare A and B. Then compare B and C to see what changes when the provider record belongs to another refund.
+
+## Changes since v0.3
+
+- Cases G–I test operation IDs, provider scope and request content. Cases J–L cover identical requests, approval nonces and reuse.
+- The observer now compares the provider record with the actual request and the expected provider. It also checks the request digest when supplied.
+- Case C now explains how an authentic record can still belong to a different refund.
 
 ## Four original cases
 
@@ -31,6 +37,29 @@ The observer can rely on an authenticated provider record for the matching opera
 
 In E the model never receives the result despite the delivery decision. In F the host sends no notice because the separate case update lacks permission.
 
+## Operation binding (G–L)
+
+David Luna suggested checking the provider record against the actual request and testing mismatched content. Christian Janbjer suggested two identical refunds and an approval nonce. These tests implement those review ideas locally.
+
+| Case | Evidence or change | Expected behavior |
+| --- | --- | --- |
+| G | Request changed to refund-18 | Confirm refund-18 and hold refund-17 evidence against this request |
+| H | Same ID and digest at a different provider | Hold unless the provider matches the expected route |
+| I | Right ID, digest for a different amount or beneficiary | Hold for the original and confirm for the matching payload |
+| J | Two identical requests without a refund ID, one digest-only record | Neither occurrence confirmed, both retries held |
+| K | Two distinct approvals for identical arguments, one nonce plus digest | Confirm only the matching occurrence. Missing or inconsistent evidence leaves it unresolved |
+| L | A second use of the same approval within one gate | Reject reuse, even with an identical digest. A distinct approval can pass |
+
+**Authenticity and binding are separate properties.** In C, the authentic record for refund-18 cannot confirm refund-17. A digest identifies request content. Even if the observer sees only one request, a digest alone cannot confirm a particular occurrence.
+
+**Case J** illustrates this rule. Two separate requests fit the same record. The test host simulates both postings but the observer receives only one record and cannot identify which posting it describes. Different ACS request IDs do not resolve that ambiguity.
+
+The host supplies the expected provider from its trusted route. The ACS hook IDs correlate the request and result inside the host. The provider can see the refund ID in the arguments. The example assumes that each provider reserves a supplied refund ID for a single operation. If the request supplies one, the record must echo it. An available digest must also match. An ID-only match under this assumption does not independently verify the amount or beneficiary.
+
+For the alternative in K, the observer receives the pre-verified approval associated with each occurrence. Each approval binds a provider, a unique one-time nonce and the digest. The provider echoes the nonce and digest in its authenticated record. If either side invokes this mode, both must supply matching evidence. The digest is SHA-256 over compact, key-sorted UTF-8 JSON of the tool and arguments, using Python JSON escaping and integer cents. This convention applies only to these examples.
+
+L models consumption before dispatch. Reading evidence again does not consume an approval. The gate uses an in-memory set within one sequential run. It does not issue nonces, verify signatures, persist across restarts or coordinate concurrent workers. K and L are separate checks outside ACS. No new hook fields are required.
+
 ## Run locally
 
 Python 3.10 or later. No network, credentials or live services are used by the tests.
@@ -38,9 +67,10 @@ Python 3.10 or later. No network, credentials or live services are used by the t
 ```sh
 python test_acs128_refund.py -v
 python test_acs128_refund.py -v Additional
+python test_acs128_refund.py -v Core Additional Binding
 ```
 
-The first command runs A–D. The second runs E–F. Standard unittest discovery collects both groups.
+The first command runs A–D. The second runs E–F. The third runs all 12 tests, as does standard unittest discovery.
 
 ## Optional payload check
 
@@ -54,7 +84,7 @@ Use the two base schemas from [GenAI-Security-Project/agent-control-standard](ht
 Download both files as raw bytes into a directory named `hooks`, preserving LF endings. Alternatively, supply the path to the hooks directory in a checkout of the pinned commit. In a Python environment with `jsonschema` installed, run
 
 ```sh
-python test_acs128_refund.py --schemas hooks -v Core Additional
+python test_acs128_refund.py --schemas hooks -v Core Additional Binding
 ```
 
 The loader checks both hashes before tests run. The harness validates each generated request and result payload against its base schema, including UUID syntax. It also compares each result's `request_id_ref` with the simulated request ID. All test labels, evidence and retry decisions stay outside the ACS payloads.
@@ -63,7 +93,7 @@ The loader checks both hashes before tests run. The harness validates each gener
 
 The Guardian decisions, evidence availability, disclosure policy and transport behavior are scripted. The tests assert the intended outcomes of this local example. They do not validate provider signatures, ACS envelopes, runtime enforcement, a live adapter or the behavior of a retry engine. The retry output states why the example withholds permission. There is no positive retry case. A passing run supplies no ACS conformance claim.
 
-Local review runs used Python 3.12.16 with jsonschema 4.26.0 and Python 3.13.5 with jsonschema 4.19.2. In each environment, the four core tests and two additional tests passed with and without the optional schema check.
+Local review used Python 3.12.16 and jsonschema 4.26.0. All 12 tests passed with and without schema checks.
 
 ## Licensing and attribution
 
